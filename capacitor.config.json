@@ -1,0 +1,9 @@
+{
+  "appId": "com.hanz.gymtracker",
+  "appName": "Gym Tracker",
+  "webDir": "www",
+  "android": {
+    "backgroundColor": "#13151A",
+    "adjustMarginsForEdgeToEdge": "force"
+  }
+}

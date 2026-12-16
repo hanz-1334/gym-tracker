@@ -1931,8 +1931,37 @@ function vibrate(pattern) {
   if (navigator.vibrate) navigator.vibrate(pattern);
 }
 
+/* ======================================================================
+   APP ANDROID (Capacitor)
+   Dentro de la app instalada no hay descargas del navegador ni wake lock
+   web: se usan los plugins nativos. En la web todo sigue igual.
+   ====================================================================== */
+const IS_NATIVE = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
+const NativeFilesystem = IS_NATIVE ? window.Capacitor.registerPlugin('Filesystem') : null;
+const NativeShare = IS_NATIVE ? window.Capacitor.registerPlugin('Share') : null;
+const NativeKeepAwake = IS_NATIVE ? window.Capacitor.registerPlugin('KeepAwake') : null;
+
+// Guarda el archivo dentro de la app y abre el menú "Compartir" de Android
+// para mandarlo a Drive, Archivos, WhatsApp, correo, etc.
+async function shareFileNative(filename, text) {
+  try {
+    const { uri } = await NativeFilesystem.writeFile({ path: filename, data: text, directory: 'CACHE', encoding: 'utf8' });
+    await NativeShare.share({ title: filename, files: [uri], dialogTitle: 'Guardar o enviar archivo' });
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    if (!/cancel/i.test(msg)) window.alert('No se pudo guardar el archivo: ' + msg);
+  }
+}
+
+let nativeAwake = false;
 let wakeLock = null;
 async function requestWakeLock() {
+  if (IS_NATIVE) {
+    if (!sw || nativeAwake) return;
+    nativeAwake = true;
+    NativeKeepAwake.keepAwake().catch(() => { nativeAwake = false; });
+    return;
+  }
   if (!('wakeLock' in navigator) || wakeLock) return;
   try {
     const lock = await navigator.wakeLock.request('screen');
@@ -1942,6 +1971,10 @@ async function requestWakeLock() {
   } catch (e) { /* no disponible o denegado */ }
 }
 function releaseWakeLock() {
+  if (nativeAwake) {
+    nativeAwake = false;
+    NativeKeepAwake.allowSleep().catch(() => {});
+  }
   if (wakeLock) wakeLock.release().catch(() => {});
   wakeLock = null;
 }
@@ -2367,6 +2400,7 @@ function csvField(value) {
   return /[",\r\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
 }
 function downloadFile(filename, text, mime) {
+  if (IS_NATIVE) { shareFileNative(filename, text); return; }
   const blob = new Blob([text], { type: mime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
@@ -3158,15 +3192,7 @@ document.getElementById('download-food-btn').addEventListener('click', () => {
     showToast('No hay comidas en ese rango');
     return;
   }
-  const blob = new Blob(['﻿' + csv], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = `alimentacion-${from}_a_${to}.csv`;
-  document.body.appendChild(a);
-  a.click();
-  a.remove();
-  URL.revokeObjectURL(url);
+  downloadFile(`alimentacion-${from}_a_${to}.csv`, '﻿' + csv, 'text/csv;charset=utf-8;');
 });
 
 /* ======================================================================
@@ -3210,7 +3236,7 @@ document.querySelectorAll('.tab-btn').forEach((btn) => {
 renderDayView();
 renderDataView();
 
-if ('serviceWorker' in navigator) {
+if ('serviceWorker' in navigator && !IS_NATIVE) {
   // En cuanto una versión nueva del service worker toma el control (gracias a
   // skipWaiting + clients.claim en sw.js), recarga una vez para mostrar el
   // HTML/JS nuevo. Sin esto, el navegador instala la actualización en segundo
