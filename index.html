@@ -775,6 +775,95 @@
 
 <script>
 /* ======================================================================
+   APP ANDROID (Capacitor)
+   Dentro de la app instalada no hay descargas del navegador, wake lock web
+   ni avisos con la pantalla bloqueada: se usan los plugins nativos. En la
+   web todo sigue igual. Si algo de Capacitor falla, la app sigue como web
+   en vez de romperse.
+   ====================================================================== */
+const CAP = window.Capacitor;
+const IS_NATIVE = !!(CAP && typeof CAP.isNativePlatform === 'function' && CAP.isNativePlatform()
+  && typeof CAP.registerPlugin === 'function');
+function nativePlugin(name) {
+  if (!IS_NATIVE) return null;
+  try { return CAP.registerPlugin(name); } catch (e) { return null; }
+}
+const NativeFilesystem = nativePlugin('Filesystem');
+const NativeShare = nativePlugin('Share');
+const NativeKeepAwake = nativePlugin('KeepAwake');
+const NativeNotifications = nativePlugin('LocalNotifications');
+
+// Guarda el archivo dentro de la app y abre el menú "Compartir" de Android
+// para mandarlo a Drive, Archivos, WhatsApp, correo, etc.
+async function shareFileNative(filename, text) {
+  try {
+    const { uri } = await NativeFilesystem.writeFile({ path: filename, data: text, directory: 'CACHE', encoding: 'utf8' });
+    await NativeShare.share({ title: filename, files: [uri], dialogTitle: 'Guardar o enviar archivo' });
+  } catch (e) {
+    const msg = String((e && e.message) || e);
+    if (!/cancel/i.test(msg)) window.alert('No se pudo guardar el archivo: ' + msg);
+  }
+}
+
+// Aviso de fin de descanso con el teléfono bloqueado o la app en segundo plano.
+// Solo se programa mientras la app no está a la vista: con la app abierta el
+// aviso lo da la propia barra (pitido + vibración), así nunca suena doble.
+const REST_NOTIF_ID = 1001;
+let restNotifReady = null; // promesa: { allowed, exact }
+function prepareRestNotifications() {
+  if (!NativeNotifications) return Promise.resolve({ allowed: false, exact: false });
+  if (restNotifReady) return restNotifReady;
+  restNotifReady = (async () => {
+    try {
+      let perm = await NativeNotifications.checkPermissions();
+      if (perm.display === 'prompt' || perm.display === 'prompt-with-rationale') {
+        perm = await NativeNotifications.requestPermissions();
+      }
+      if (perm.display !== 'granted') return { allowed: false, exact: false };
+      await NativeNotifications.createChannel({
+        id: 'descanso', name: 'Fin de descanso', description: 'Aviso cuando termina el descanso entre series',
+        importance: 5, visibility: 1, vibration: true,
+      });
+      let exact = true;
+      try {
+        const ex = await NativeNotifications.checkExactNotificationSetting();
+        exact = ex.exact_alarm === 'granted';
+      } catch (e) { /* versiones sin este ajuste: exacto por defecto */ }
+      return { allowed: true, exact };
+    } catch (e) {
+      return { allowed: false, exact: false };
+    }
+  })();
+  return restNotifReady;
+}
+let restNotifScheduled = false;
+async function syncRestNotification() {
+  if (!NativeNotifications) return;
+  const st = timerState;
+  const want = !!st && document.visibilityState === 'hidden' && st.endsAt - Date.now() > 1000;
+  if (restNotifScheduled) {
+    restNotifScheduled = false;
+    NativeNotifications.cancel({ notifications: [{ id: REST_NOTIF_ID }] }).catch(() => {});
+  }
+  if (!want) return;
+  const ready = await prepareRestNotifications();
+  if (!ready.allowed) return;
+  restNotifScheduled = true;
+  NativeNotifications.schedule({ notifications: [{
+    id: REST_NOTIF_ID,
+    title: 'Descanso terminado',
+    body: st.exName ? `Siguiente serie · ${st.exName}` : 'Siguiente serie',
+    channelId: 'descanso',
+    smallIcon: 'ic_stat_gym',
+    autoCancel: true,
+    // Sin permiso de alarma exacta no se pide (abriría Ajustes al bloquear el teléfono).
+    isExactNotification: ready.exact,
+    schedule: { at: new Date(st.endsAt), allowWhileIdle: true },
+  }] }).catch(() => { restNotifScheduled = false; });
+}
+document.addEventListener('visibilitychange', () => { syncRestNotification(); });
+
+/* ======================================================================
    ZONA DE RUTINA — EDITAR AQUÍ
    Rutina incluida en la app. Desde la pestaña Datos se puede pegar el JSON
    de un bloque nuevo, que la reemplaza sin tocar este archivo.
@@ -1799,7 +1888,8 @@ let timerState = null; // { totalSec, endsAt, rafId }
 function startRestTimer(seconds, exName) {
   clearTimerLoop();
   timerExNameEl.textContent = `Descanso · ${exName}`;
-  timerState = { totalSec: seconds, endsAt: Date.now() + seconds * 1000 };
+  timerState = { totalSec: seconds, endsAt: Date.now() + seconds * 1000, exName };
+  prepareRestNotifications(); // la primera vez pide el permiso de notificaciones (con la app abierta)
   timerBar.classList.add('show');
   document.body.classList.add('timer-on');
   tickTimer();
@@ -1823,8 +1913,12 @@ function tickTimer() {
 }
 
 function finishRestTimer() {
-  playBeep();
-  if (navigator.vibrate) navigator.vibrate([200, 100, 200, 100, 300]);
+  // Si el descanso terminó hace rato (app en segundo plano), ya avisó la notificación.
+  const late = Date.now() - timerState.endsAt > 3000;
+  if (!late) {
+    playBeep();
+    if (navigator.vibrate) navigator.vibrate([200, 100, 200, 100, 300]);
+  }
   timerTimeEl.textContent = '00:00';
   const finished = timerState;
   setTimeout(() => {
@@ -1839,6 +1933,7 @@ function clearTimerLoop() {
 function closeTimer() {
   clearTimerLoop();
   timerState = null;
+  syncRestNotification();
   timerBar.classList.remove('show');
   document.body.classList.remove('timer-on');
 }
@@ -1848,6 +1943,7 @@ document.getElementById('timer-add').addEventListener('click', () => {
   if (!timerState) return;
   timerState.endsAt += 15000;
   timerState.totalSec += 15;
+  syncRestNotification();
 });
 
 let audioCtx = null;
@@ -1931,32 +2027,10 @@ function vibrate(pattern) {
   if (navigator.vibrate) navigator.vibrate(pattern);
 }
 
-/* ======================================================================
-   APP ANDROID (Capacitor)
-   Dentro de la app instalada no hay descargas del navegador ni wake lock
-   web: se usan los plugins nativos. En la web todo sigue igual.
-   ====================================================================== */
-const IS_NATIVE = !!(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform());
-const NativeFilesystem = IS_NATIVE ? window.Capacitor.registerPlugin('Filesystem') : null;
-const NativeShare = IS_NATIVE ? window.Capacitor.registerPlugin('Share') : null;
-const NativeKeepAwake = IS_NATIVE ? window.Capacitor.registerPlugin('KeepAwake') : null;
-
-// Guarda el archivo dentro de la app y abre el menú "Compartir" de Android
-// para mandarlo a Drive, Archivos, WhatsApp, correo, etc.
-async function shareFileNative(filename, text) {
-  try {
-    const { uri } = await NativeFilesystem.writeFile({ path: filename, data: text, directory: 'CACHE', encoding: 'utf8' });
-    await NativeShare.share({ title: filename, files: [uri], dialogTitle: 'Guardar o enviar archivo' });
-  } catch (e) {
-    const msg = String((e && e.message) || e);
-    if (!/cancel/i.test(msg)) window.alert('No se pudo guardar el archivo: ' + msg);
-  }
-}
-
 let nativeAwake = false;
 let wakeLock = null;
 async function requestWakeLock() {
-  if (IS_NATIVE) {
+  if (NativeKeepAwake) {
     if (!sw || nativeAwake) return;
     nativeAwake = true;
     NativeKeepAwake.keepAwake().catch(() => { nativeAwake = false; });
@@ -2400,7 +2474,7 @@ function csvField(value) {
   return /[",\r\n]/.test(str) ? `"${str.replace(/"/g, '""')}"` : str;
 }
 function downloadFile(filename, text, mime) {
-  if (IS_NATIVE) { shareFileNative(filename, text); return; }
+  if (NativeFilesystem && NativeShare) { shareFileNative(filename, text); return; }
   const blob = new Blob([text], { type: mime });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
